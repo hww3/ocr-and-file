@@ -990,6 +990,96 @@ class Client {
 }
 
 // ---------------------------------------------------------------------------
+// Tool definition builder
+// ---------------------------------------------------------------------------
+
+//! Fluent builder for a single tool definition.
+//!
+//! Combines the OpenAI JSON Schema definition and the Pike callback in one
+//! object. Pass instances to @[ToolRunner.add_tool].
+//!
+//! @example
+//! @code
+//!   OpenAI.ToolDefinition weather = OpenAI.ToolDefinition("get_weather")
+//!     ->description("Get the current weather for a location.")
+//!     ->param("location", "string", "City name, e.g. New York", 1)
+//!     ->on_call(lambda(mapping args) {
+//!         return sprintf("The weather in %s is 72°F and sunny.",
+//!                        args->location || "unknown");
+//!       });
+//! @endcode
+class ToolDefinition {
+  protected string _name;
+  protected string _description = "";
+  protected mapping(string:mapping) _properties = ([]);
+  protected array(string) _required = ({});
+  protected function _callback;
+
+  //! @param name
+  //!   The function name sent to the model. Must be unique within a
+  //!   @[ToolRunner] invocation.
+  void create(string name) { _name = name; }
+
+  //! Set the human-readable description of what this tool does.
+  this_program description(string desc) {
+    _description = desc;
+    return this;
+  }
+
+  //! Add a parameter to this tool's JSON Schema.
+  //!
+  //! @param name
+  //!   Parameter name.
+  //! @param type
+  //!   JSON Schema type: @expr{"string"@}, @expr{"integer"@},
+  //!   @expr{"number"@}, @expr{"boolean"@}, @expr{"array"@},
+  //!   @expr{"object"@}.
+  //! @param desc
+  //!   Human-readable description of the parameter.
+  //! @param required
+  //!   Pass 1 to mark this parameter as required (default: 0).
+  this_program param(string name, string type, string desc,
+                     void|int required) {
+    _properties[name] = ([ "type": type, "description": desc ]);
+    if (required)
+      _required += ({ name });
+    return this;
+  }
+
+  //! Set the Pike callback invoked when the model calls this tool.
+  //!
+  //! The callback receives a @expr{mapping@} of decoded argument values
+  //! and must return a @expr{string@} result (or a mapping/array that
+  //! will be JSON-encoded).
+  this_program on_call(function cb) {
+    _callback = cb;
+    return this;
+  }
+
+  //! Return the wire-format tool definition mapping expected by the API.
+  mapping to_mapping() {
+    return ([
+      "type": "function",
+      "function": ([
+        "name":        _name,
+        "description": _description,
+        "parameters":  ([
+          "type":       "object",
+          "properties": _properties,
+          "required":   _required,
+        ]),
+      ]),
+    ]);
+  }
+
+  //! Return the tool name.
+  string get_name() { return _name; }
+
+  //! Return the callback function registered with @[on_call].
+  function get_callback() { return _callback; }
+}
+
+// ---------------------------------------------------------------------------
 // Tool-calling dispatch loop
 // ---------------------------------------------------------------------------
 
@@ -1030,6 +1120,18 @@ class ToolRunner {
   this_program tools(array(mapping) t) { _tools = t; return this; }
   this_program callbacks(mapping(string:function) c) { _callbacks = c; return this; }
   this_program max_iterations(int n) { _max_iterations = n; return this; }
+
+  //! Register a @[ToolDefinition], adding its schema to the tools list
+  //! and its callback to the dispatch table.
+  //!
+  //! May be called multiple times to register several tools.
+  //! Compatible with the existing @[tools] and @[callbacks] methods —
+  //! both APIs can be mixed freely.
+  this_program add_tool(ToolDefinition td) {
+    _tools     += ({ td->to_mapping() });
+    _callbacks += ([ td->get_name(): td->get_callback() ]);
+    return this;
+  }
 
   this_program system(string text) {
     _messages += ({ system_message(text) });
