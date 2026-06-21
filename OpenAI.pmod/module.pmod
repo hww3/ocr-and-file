@@ -1051,6 +1051,24 @@ class ToolDefinition {
   //! The callback receives a @expr{mapping@} of decoded argument values
   //! and must return a @expr{string@} result (or a mapping/array that
   //! will be JSON-encoded).
+  //!
+  //! @b{Error handling:@} If the tool cannot complete its work (e.g. a
+  //! requested file does not exist, an argument is invalid, or an external
+  //! call fails), return a plain error string rather than throwing. The
+  //! model receives that string as the tool result and can respond
+  //! gracefully — explaining the problem to the user or trying an
+  //! alternative. Throwing is also safe: @[ToolRunner] wraps every
+  //! callback in @expr{catch@} and converts uncaught errors into an error
+  //! string automatically, but you lose control over the message the model
+  //! sees. Prefer explicit returns for expected failure modes:
+  //!
+  //! @code
+  //!   ->on_call(lambda(mapping args) {
+  //!       if (!file_stat(args->path))
+  //!         return sprintf("Error: file '%s' does not exist.", args->path);
+  //!       return Stdio.read_file(args->path);
+  //!     })
+  //! @endcode
   this_program on_call(function cb) {
     _callback = cb;
     return this;
