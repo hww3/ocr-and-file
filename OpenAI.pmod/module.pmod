@@ -1014,6 +1014,9 @@ class ToolDefinition {
   protected mapping(string:mapping) _properties = ([]);
   protected array(string) _required = ({});
   protected function _callback;
+  protected function _before_call;
+  protected function _after_call;
+  protected function _on_error;
 
   //! @param name
   //!   The function name sent to the model. Must be unique within a
@@ -1074,6 +1077,59 @@ class ToolDefinition {
     return this;
   }
 
+  //! Set a lifecycle hook invoked before the tool callback is called.
+  //!
+  //! The hook receives the tool name (string) and parsed arguments (mapping).
+  //! Return a string to veto the call (the string becomes the tool result,
+  //! the callback is skipped, and @[after_call] does NOT fire). Return 0 to
+  //! proceed normally.
+  //!
+  //! @note
+  //!   Empty string @expr{""@} is truthy in Pike and counts as a veto.
+  //! @note
+  //!   Mutating the args mapping in place is intentional, allowing argument
+  //!   sanitization before the callback runs.
+  //!
+  //! @seealso
+  //!   @[after_call], @[on_error], @[ToolRunner.before_call]
+  this_program before_call(function cb) {
+    _before_call = cb;
+    return this;
+  }
+
+  //! Set a lifecycle hook invoked after the tool callback returns.
+  //!
+  //! The hook receives the tool name (string), arguments (mapping), and
+  //! result (string). Return a string to replace the result sent to the
+  //! model; return 0 to keep the original result.
+  //!
+  //! Fires @[ToolDefinition] hooks first, then @[ToolRunner] hooks
+  //! (inside-out order).
+  //!
+  //! @seealso
+  //!   @[before_call], @[on_error], @[ToolRunner.after_call]
+  this_program after_call(function cb) {
+    _after_call = cb;
+    return this;
+  }
+
+  //! Set a lifecycle hook invoked when the tool callback throws an error.
+  //!
+  //! The hook receives the tool name (string), arguments (mapping), and
+  //! error object (mixed). Return a string to override the error message;
+  //! return 0 to fall through to the next handler.
+  //!
+  //! Covers callback exceptions only (not unknown function or parse errors).
+  //! Fires @[ToolDefinition] hooks first, then @[ToolRunner] hooks
+  //! (inside-out order).
+  //!
+  //! @seealso
+  //!   @[before_call], @[after_call], @[ToolRunner.on_error]
+  this_program on_error(function cb) {
+    _on_error = cb;
+    return this;
+  }
+
   //! Return the wire-format tool definition mapping expected by the API.
   mapping to_mapping() {
     return ([
@@ -1095,6 +1151,15 @@ class ToolDefinition {
 
   //! Return the callback function registered with @[on_call].
   function get_callback() { return _callback; }
+
+  //! Return the before_call hook function.
+  function get_before_call() { return _before_call; }
+
+  //! Return the after_call hook function.
+  function get_after_call() { return _after_call; }
+
+  //! Return the on_error hook function.
+  function get_on_error() { return _on_error; }
 }
 
 // ---------------------------------------------------------------------------
@@ -1131,6 +1196,10 @@ class ToolRunner {
   protected mapping(string:function) _callbacks = ([]);
   protected array(mapping) _messages = ({});
   protected int _max_iterations = 10;
+  protected mapping(string:ToolDefinition) _tool_defs = ([]);
+  protected function _before_call;
+  protected function _after_call;
+  protected function _on_error;
 
   void create(object client_obj) { _client = client_obj; }
 
@@ -1139,8 +1208,48 @@ class ToolRunner {
   this_program callbacks(mapping(string:function) c) { _callbacks = c; return this; }
   this_program max_iterations(int n) { _max_iterations = n; return this; }
 
-  //! Register a @[ToolDefinition], adding its schema to the tools list
-  //! and its callback to the dispatch table.
+  //! Set a global hook invoked before every tool callback.
+  //!
+  //! Fires before any per-tool @[ToolDefinition.before_call] hook.
+  //! See @[ToolDefinition.before_call] for return-value semantics:
+  //! return a @expr{string@} to veto the call, return @expr{0@} to proceed.
+  //!
+  //! @seealso
+  //!   @[after_call], @[on_error], @[ToolDefinition.before_call]
+  this_program before_call(function cb) {
+    _before_call = cb;
+    return this;
+  }
+
+  //! Set a global hook invoked after every tool callback returns.
+  //!
+  //! Fires after any per-tool @[ToolDefinition.after_call] hook
+  //! (inside-out order). Return a @expr{string@} to replace the result;
+  //! return @expr{0@} to keep the original.
+  //!
+  //! @seealso
+  //!   @[before_call], @[on_error], @[ToolDefinition.after_call]
+  this_program after_call(function cb) {
+    _after_call = cb;
+    return this;
+  }
+
+  //! Set a global hook invoked when a tool callback throws.
+  //!
+  //! Fires after any per-tool @[ToolDefinition.on_error] hook
+  //! (inside-out order). Return a @expr{string@} to override the error
+  //! message; return @expr{0@} to use the default error formatting.
+  //!
+  //! @seealso
+  //!   @[before_call], @[after_call], @[ToolDefinition.on_error]
+  this_program on_error(function cb) {
+    _on_error = cb;
+    return this;
+  }
+
+  //! Register a @[ToolDefinition], adding its schema to the tools list,
+  //! its callback to the dispatch table, and retaining the object for
+  //! per-tool lifecycle hook invocation during @[run].
   //!
   //! May be called multiple times to register several tools.
   //! Compatible with the existing @[tools] and @[callbacks] methods —
@@ -1148,6 +1257,7 @@ class ToolRunner {
   this_program add_tool(ToolDefinition td) {
     _tools     += ({ td->to_mapping() });
     _callbacks += ([ td->get_name(): td->get_callback() ]);
+    _tool_defs += ([ td->get_name(): td ]);
     return this;
   }
 
@@ -1194,24 +1304,80 @@ class ToolRunner {
 
       // Execute each tool call and append the result.
       foreach (choice->message->tool_calls, ToolCall tc) {
+        string name = tc->func->name;
         string result_str;
-        if (!_callbacks[tc->func->name]) {
-          result_str = "Error: unknown function '" + tc->func->name + "'";
+
+        if (!_callbacks[name]) {
+          result_str = "Error: unknown function '" + name + "'";
         } else {
-          mixed cb_err = catch {
-            mapping args;
-            mixed parse_err = catch {
-              args = Standards.JSON.decode(tc->func->arguments);
-            };
-            if (parse_err || !mappingp(args)) {
-              result_str = "Error: could not parse arguments: " + tc->func->arguments;
-            } else {
-              mixed ret = _callbacks[tc->func->name](args);
-              result_str = stringp(ret) ? ret : Standards.JSON.encode(ret);
-            }
+          // Parse arguments.
+          mapping args;
+          mixed parse_err = catch {
+            args = Standards.JSON.decode(tc->func->arguments);
           };
-          if (cb_err)
-            result_str = "Error: " + Error.mkerror(cb_err)->message();
+          if (parse_err || !mappingp(args)) {
+            result_str = "Error: could not parse arguments: " + tc->func->arguments;
+          } else {
+            // Look up per-tool ToolDefinition (may be 0 for tools registered via callbacks()).
+            ToolDefinition td = _tool_defs[name];
+
+            // before_call hooks: Runner first (outside-in), then ToolDefinition.
+            // A string return vetoes the call; after_call does NOT fire on veto.
+            int vetoed = 0;
+            if (_before_call) {
+              mixed hook_err = catch {
+                mixed r = _before_call(name, args);
+                if (stringp(r)) { result_str = r; vetoed = 1; }
+              };
+            }
+            if (!vetoed && td && td->get_before_call()) {
+              mixed hook_err = catch {
+                mixed r = td->get_before_call()(name, args);
+                if (stringp(r)) { result_str = r; vetoed = 1; }
+              };
+            }
+
+            if (!vetoed) {
+              // Invoke the tool callback.
+              mixed cb_err = catch {
+                mixed ret = _callbacks[name](args);
+                result_str = stringp(ret) ? ret : Standards.JSON.encode(ret);
+              };
+
+              if (cb_err) {
+                // on_error hooks: ToolDefinition first (inside-out), then Runner.
+                int handled = 0;
+                if (td && td->get_on_error()) {
+                  mixed hook_err = catch {
+                    mixed r = td->get_on_error()(name, args, cb_err);
+                    if (stringp(r)) { result_str = r; handled = 1; }
+                  };
+                }
+                if (!handled && _on_error) {
+                  mixed hook_err = catch {
+                    mixed r = _on_error(name, args, cb_err);
+                    if (stringp(r)) { result_str = r; handled = 1; }
+                  };
+                }
+                if (!handled)
+                  result_str = "Error: " + Error.mkerror(cb_err)->message();
+              } else {
+                // after_call hooks: ToolDefinition first (inside-out), then Runner.
+                if (td && td->get_after_call()) {
+                  mixed hook_err = catch {
+                    mixed r = td->get_after_call()(name, args, result_str);
+                    if (stringp(r)) result_str = r;
+                  };
+                }
+                if (_after_call) {
+                  mixed hook_err = catch {
+                    mixed r = _after_call(name, args, result_str);
+                    if (stringp(r)) result_str = r;
+                  };
+                }
+              }
+            }
+          }
         }
 
         _messages += ({ ([
