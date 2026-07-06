@@ -824,10 +824,10 @@ class Client {
   //!   server does not require authentication.
   //! @param base_url
   //!   Base URL of the API server. Defaults to @[DEFAULT_BASE_URL].
-  void create(string api_key, void|string base_url) {
+  void create(string api_key, void|string|Standards.URI base_url) {
     this::api_key  = api_key;
-    this::base_url = (base_url && sizeof(base_url))
-                     ? base_url : DEFAULT_BASE_URL;
+    this::base_url = (string)((base_url && sizeof(base_url))
+                     ? base_url : DEFAULT_BASE_URL);
     // Strip trailing slash for consistent path joining.
     if (sizeof(this::base_url) && this::base_url[-1] == '/')
       this::base_url = this::base_url[..<1];
