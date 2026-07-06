@@ -22,7 +22,8 @@
 // Configuration
 // ---------------------------------------------------------------------------
 
-protected constant API_BASE_URL = "http://127.0.0.1:8000";
+protected constant API_BASE_URL = "http://hs-mac-studio.local:8124";
+protected constant API_TOKEN = "1234";
 protected constant MAGICK        = "magick";
 protected constant OCR_MODEL     = "chandra";
 protected constant ANALYSIS_MODEL = "gemma4";
@@ -185,7 +186,7 @@ protected string|int(0..0) ocr_pdf(string pdf_path, object ai) {
           OpenAI.text_part(OCR_PROMPT),
         }))
         ->send();
-    };
+     };
 
     if (err) {
       log("OCR: API error on page %d: %s",
@@ -724,7 +725,31 @@ int main(int argc, array(string) argv) {
   if (!file_stat(processed_dir)) mkdir(processed_dir);
   if (!file_stat(failed_dir))    mkdir(failed_dir);
 
-  object ai = OpenAI.Client("", API_BASE_URL);
+  int found_connectable_host = 0;
+  Standards.URI u = Standards.URI(API_BASE_URL);
+  array x = System.gethostbyname(u->host);
+  if(!x) {
+     log("Unable to find hostname " + u->host + ", quitting");
+     exit(1);
+  }
+
+  foreach(x[1];; string addr) {
+     u->host = addr;
+     mixed r;
+     if(catch(r = Protocols.HTTP.get_url(u)))
+       log("Unable to connect to api host " + u->host);  
+     else if(r) {
+        found_connectable_host = 1;
+        break;
+     }
+  }
+
+  if(!found_connectable_host) {
+    log("Unable to connect to API at " + u + ", exiting\n"); 
+    exit(1);
+  }
+
+  object ai = OpenAI.Client(API_TOKEN, u);
 
   // Start the single worker thread that serialises all OCR/analysis work.
   Thread.Thread(run_worker, ai);
