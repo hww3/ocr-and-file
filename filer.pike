@@ -30,7 +30,6 @@ protected constant ANALYSIS_MODEL = "gemma4";
 protected constant OCR_DPI       = 200;
 protected constant OCR_MAX_TOKENS = 4096;
 protected constant ANALYSIS_MAX_TOKENS = 512;
-protected constant INITIAL_CHUNK = 8000;
 
 protected constant SMTP_SERVER   = "smtp.inst.hww3.hickory.cns.welliver.org";
 protected constant REPORT_ADDR   = "william@welliver.org";
@@ -155,16 +154,64 @@ protected int rasterize_page(string pdf_path, int page_index,
   return proc->wait() == 0;
 }
 
-//! Run OCR on a single PDF, returning the concatenated page text, or 0.
-protected string|int(0..0) ocr_pdf(string pdf_path, object ai) {
-  int pages = count_pages(pdf_path);
+//! OCR a single page of a PDF. Returns the text (with page header if
+//! total_pages > 1), or 0 on any failure.
+protected string|int(0..0) ocr_single_page(string pdf_path, int page_index,
+                                            int total_pages, object ai) {
+  string tmp_dir = sprintf("/tmp/filer_ocr_%d_%d", getpid(), time());
+  mkdir(tmp_dir);
+
+  string img_path = sprintf("%s/page_%04d.jpg", tmp_dir, page_index);
+  if (!rasterize_page(pdf_path, page_index, img_path)) {
+    log("OCR: rasterize failed for page %d of %s", page_index + 1, pdf_path);
+    rm(tmp_dir);
+    return 0;
+  }
+
+  string img_data = Stdio.read_file(img_path);
+  rm(img_path);
+  if (!img_data) {
+    rm(tmp_dir);
+    return 0;
+  }
+
+  mixed result;
+  mixed err = catch {
+    result = ai->chat->complete()
+      ->model(OCR_MODEL)
+      ->max_tokens(OCR_MAX_TOKENS)
+      ->user_parts(({
+        OpenAI.image_url_part(img_data, "image/jpeg"),
+        OpenAI.text_part(OCR_PROMPT),
+      }))
+      ->send();
+  };
+
+  rm(tmp_dir);
+
+  if (err) {
+    log("OCR: API error on page %d: %s",
+        page_index + 1, Error.mkerror(err)->message());
+    return 0;
+  }
+
+  string text = result->first_content();
+  return total_pages > 1
+    ? sprintf("--- Page %d ---\n%s", page_index + 1, text)
+    : text;
+}
+
+//! OCR pages 2..N of a PDF (indices 1..total_pages-1).
+//! Returns concatenated page texts, or 0 if any page fails.
+protected string|int(0..0) ocr_remaining_pages(string pdf_path,
+                                                int total_pages, object ai) {
   string tmp_dir = sprintf("/tmp/filer_ocr_%d_%d", getpid(), time());
   mkdir(tmp_dir);
 
   array(string) page_texts = ({});
   int ok = 1;
 
-  for (int i = 0; i < pages; i++) {
+  for (int i = 1; i < total_pages; i++) {
     string img_path = sprintf("%s/page_%04d.jpg", tmp_dir, i);
     if (!rasterize_page(pdf_path, i, img_path)) {
       log("OCR: rasterize failed for page %d of %s", i + 1, pdf_path);
@@ -176,7 +223,7 @@ protected string|int(0..0) ocr_pdf(string pdf_path, object ai) {
     rm(img_path);
     if (!img_data) { ok = 0; break; }
 
-    OpenAI.ChatCompletion result;
+    mixed result;
     mixed err = catch {
       result = ai->chat->complete()
         ->model(OCR_MODEL)
@@ -196,9 +243,7 @@ protected string|int(0..0) ocr_pdf(string pdf_path, object ai) {
     }
 
     string text = result->first_content();
-    page_texts += ({ pages > 1
-                     ? sprintf("--- Page %d ---\n%s", i + 1, text)
-                     : text });
+    page_texts += ({ sprintf("--- Page %d ---\n%s", i + 1, text) });
   }
 
   rm(tmp_dir);
@@ -305,41 +350,21 @@ protected mapping|int(0..0) call_analysis_model(object ai, string text) {
   return 0;
 }
 
-//! Run two-pass analysis on cleaned OCR text. Returns mapping or 0.
+//! Run analysis on cleaned OCR text. Returns mapping or 0.
 protected mapping|int(0..0) analyse(object ai, string ocr_text) {
   ocr_text = clean_ocr_html(ocr_text);
 
-  int total = sizeof(ocr_text);
-  int truncated = total > INITIAL_CHUNK;
-  string chunk = truncated ? ocr_text[..INITIAL_CHUNK-1] : ocr_text;
+  log("Analysis: %d chars", sizeof(ocr_text));
 
-  log("Analysis pass 1: %d chars%s",
-      sizeof(chunk), truncated ? sprintf(" (of %d)", total) : "");
-
-  mapping result = call_analysis_model(ai, chunk);
+  mapping result = call_analysis_model(ai, ocr_text);
   if (!result) return 0;
 
-  log("Analysis pass 1 result: %d/%02d | %s | %s | confidence=%s",
+  log("Analysis result: %d/%02d | %s | %s | confidence=%s",
       (int)(result->filing_date && result->filing_date->year),
       (int)(result->filing_date && result->filing_date->month),
       result->sender || "?",
       result->classification || "?",
       result->confidence || "?");
-
-  if (truncated && result->confidence != "high") {
-    log("Analysis pass 1 confidence: %s — retrying with full text",
-        result->confidence || "unknown");
-    result = call_analysis_model(ai, ocr_text);
-    if (!result) return 0;
-    log("Analysis pass 2 result: %d/%02d | %s | %s | confidence=%s",
-        (int)(result->filing_date && result->filing_date->year),
-        (int)(result->filing_date && result->filing_date->month),
-        result->sender || "?",
-        result->classification || "?",
-        result->confidence || "?");
-  } else if (truncated) {
-    log("Analysis pass 1 confidence: high — skipping full document");
-  }
 
   return result;
 }
@@ -506,43 +531,105 @@ protected void send_batch_report() {
 // Per-file pipeline
 // ---------------------------------------------------------------------------
 
-//! Process one PDF file through OCR → analysis → filing.
+//! Process one PDF file through lazy OCR → analysis → filing.
+//! OCRs page 1 first; only OCRs remaining pages if page-1 analysis
+//! is not high-confidence or is incomplete.
 protected void process_file(string pdf_path, object ai) {
   string basename = (pdf_path / "/")[-1];
   log("Processing: %s", basename);
 
-  // OCR
-  string ocr_text = ocr_pdf(pdf_path, ai);
-  if (!ocr_text) {
-    log("OCR failed for %s — moving to failed/", basename);
+  int pages = count_pages(pdf_path);
+  log("OCR: %d page(s) found in %s", pages, basename);
+
+  // Stage 1: OCR and analyze page 1 only.
+  string page1_text = ocr_single_page(pdf_path, 0, pages, ai);
+  if (!page1_text) {
+    log("OCR failed for page 1 of %s — moving to failed/", basename);
     move_file(pdf_path, failed_dir + "/" + basename);
     record_result(([ "filename": basename, "success": 0,
                      "reason": "OCR failed" ]));
     return;
   }
-  log("OCR complete: %d chars", sizeof(ocr_text));
+  log("OCR page 1 complete: %d chars", sizeof(page1_text));
 
-  // Analysis
-  mapping meta = analyse(ai, ocr_text);
-  if (!meta) {
-    log("Analysis failed for %s — moving to failed/", basename);
-    move_file(pdf_path, failed_dir + "/" + basename);
-    record_result(([ "filename": basename, "success": 0,
-                     "reason": "analysis failed" ]));
-    return;
-  }
+  mapping meta = analyse(ai, page1_text);
 
-  // Validate required fields
-  if (!mappingp(meta->filing_date) ||
-      !meta->filing_date->month || !meta->filing_date->year ||
-      !stringp(meta->sender) || !sizeof(meta->sender) ||
-      !stringp(meta->classification) || !sizeof(meta->classification)) {
-    log("Analysis returned incomplete metadata for %s: %s — moving to failed/",
-        basename, Standards.JSON.encode(meta));
-    move_file(pdf_path, failed_dir + "/" + basename);
-    record_result(([ "filename": basename, "success": 0,
-                     "reason": "incomplete metadata" ]));
-    return;
+  // Check if page 1 analysis alone is sufficient.
+  int page1_ok = meta &&
+    mappingp(meta->filing_date) &&
+    meta->filing_date->month && meta->filing_date->year &&
+    stringp(meta->sender) && sizeof(meta->sender) &&
+    stringp(meta->classification) && sizeof(meta->classification) &&
+    meta->confidence == "high";
+
+  if (page1_ok) {
+    log("Page 1 analysis sufficient (high confidence) — skipping %d remaining page(s)",
+        pages - 1);
+  } else {
+    // Stage 2: fall back to full document if needed.
+    if (pages == 1) {
+      // Single-page doc — no remaining pages to fall back to.
+      if (!meta) {
+        log("Analysis failed for %s — moving to failed/", basename);
+        move_file(pdf_path, failed_dir + "/" + basename);
+        record_result(([ "filename": basename, "success": 0,
+                         "reason": "analysis failed" ]));
+        return;
+      }
+      if (!mappingp(meta->filing_date) ||
+          !meta->filing_date->month || !meta->filing_date->year ||
+          !stringp(meta->sender) || !sizeof(meta->sender) ||
+          !stringp(meta->classification) || !sizeof(meta->classification)) {
+        log("Analysis returned incomplete metadata for %s: %s — moving to failed/",
+            basename, Standards.JSON.encode(meta));
+        move_file(pdf_path, failed_dir + "/" + basename);
+        record_result(([ "filename": basename, "success": 0,
+                         "reason": "incomplete metadata" ]));
+        return;
+      }
+      // Confidence not "high" but metadata complete — accept it.
+      log("Single-page doc: accepting %s confidence result", meta->confidence || "?");
+    } else {
+      // Multi-page doc — OCR remaining pages and re-analyse.
+      string reason = !meta ? "analysis failed" :
+                      (meta->confidence != "high" ?
+                       sprintf("page 1 confidence: %s", meta->confidence || "unknown") :
+                       "incomplete metadata");
+      log("Page 1 analysis insufficient (%s) — OCRing remaining %d page(s)",
+          reason, pages - 1);
+
+      string rest_text = ocr_remaining_pages(pdf_path, pages, ai);
+      if (!rest_text) {
+        log("OCR failed for remaining pages of %s — moving to failed/", basename);
+        move_file(pdf_path, failed_dir + "/" + basename);
+        record_result(([ "filename": basename, "success": 0,
+                         "reason": "OCR failed (remaining pages)" ]));
+        return;
+      }
+      log("OCR remaining pages complete: %d chars", sizeof(rest_text));
+
+      string full_text = page1_text + "\n\n" + rest_text;
+      meta = analyse(ai, full_text);
+      if (!meta) {
+        log("Analysis failed for %s — moving to failed/", basename);
+        move_file(pdf_path, failed_dir + "/" + basename);
+        record_result(([ "filename": basename, "success": 0,
+                         "reason": "analysis failed" ]));
+        return;
+      }
+
+      if (!mappingp(meta->filing_date) ||
+          !meta->filing_date->month || !meta->filing_date->year ||
+          !stringp(meta->sender) || !sizeof(meta->sender) ||
+          !stringp(meta->classification) || !sizeof(meta->classification)) {
+        log("Analysis returned incomplete metadata for %s: %s — moving to failed/",
+            basename, Standards.JSON.encode(meta));
+        move_file(pdf_path, failed_dir + "/" + basename);
+        record_result(([ "filename": basename, "success": 0,
+                         "reason": "incomplete metadata" ]));
+        return;
+      }
+    }
   }
 
   log("Metadata: %d/%02d | %s | %s | confidence=%s",
@@ -552,7 +639,7 @@ protected void process_file(string pdf_path, object ai) {
       meta->classification,
       meta->confidence || "?");
 
-  // File it
+  // File it.
   string dest = destination_path(meta);
   if (!move_file(pdf_path, dest)) {
     log("Filing failed for %s — moving to failed/", basename);
