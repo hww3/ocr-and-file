@@ -2,8 +2,9 @@
   "watch_dir": "/path/to/incoming",
   "output_dir": "/path/to/FilingCabinet",
 
+  "_note_api_base_url": "Prefer a bare IP address over a '.local' mDNS hostname. Pike's HTTP client (used by OpenAI.pmod) tries IPv6 first when a hostname resolves to both an IPv6 link-local address and an IPv4 address (typical for Bonjour/mDNS names on Macs), and unlike curl it does NOT fall back to IPv4 if that fails -- you'll get a plain 'Connection refused' even though the server is up and reachable. Using the IP directly sidesteps it.",
   "api": {
-    "base_url": "http://hs-mac-studio.local:8124",
+    "base_url": "http://192.168.1.125:8124",
     "token": "changeme"
   },
 
