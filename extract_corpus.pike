@@ -66,30 +66,11 @@ array(string)|int(0..0) parse_filename(string basename) {
 // variants before fuzzy clustering takes over for the rest)
 // ---------------------------------------------------------------------------
 
-//! Lowercase, strip common corporate suffixes and punctuation, collapse
-//! whitespace. Used only as the clustering key — original strings (with
-//! counts) are preserved in the output for review.
+//! Normalization key used for clustering — shared with filer.pike's
+//! sender_aliases.json lookup so the two never drift apart. See
+//! SenderKey.pmod.
 string normalize_key(string s) {
-  string k = lower_case(s);
-
-  // Strip common legal/corporate suffixes and connector words.
-  array(string) strip_terms = ({
-    ", inc.", ", inc", " inc.", " inc",
-    ", llc.", ", llc", " llc.", " llc",
-    ", co.", ", co", " co.", " co",
-    " & co.", " & co", " and co.", " and co",
-    ", ltd.", ", ltd", " ltd.", " ltd",
-    " corporation", " corp.", " corp",
-    " company", " services", " servicing",
-  });
-  foreach (strip_terms, string term) {
-    k = replace(k, term, "");
-  }
-
-  // Strip remaining punctuation, collapse whitespace.
-  k = Regexp.SimpleRegexp("[.,&]")->replace(k, " ");
-  while (search(k, "  ") >= 0) k = replace(k, "  ", " ");
-  return String.trim_all_whites(k);
+  return SenderKey.normalize_key(s);
 }
 
 // ---------------------------------------------------------------------------

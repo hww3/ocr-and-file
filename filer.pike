@@ -69,6 +69,13 @@ protected string output_dir;
 protected string processed_dir;
 protected string failed_dir;
 
+//! Sender alias table produced by consolidate_senders.pike, keyed by
+//! SenderKey.normalize_key(raw_sender) -> canonical display name. Loaded
+//! once at startup; empty mapping if sender_aliases.json doesn't exist yet
+//! (a fresh install, or before the corpus tools have ever been run) —
+//! that's a normal, non-fatal state, not an error.
+protected mapping(string:string) sender_aliases = ([]);
+
 //! Queue of absolute PDF paths waiting to be processed.
 //! The worker thread drains this one item at a time so only one
 //! OCR/analysis request is ever in flight at once.
@@ -354,6 +361,20 @@ protected mapping|int(0..0) call_analysis_model(object ai, string text) {
   return 0;
 }
 
+//! Look up a raw sender string in the sender_aliases.json table and return
+//! its canonical display name, or the original string unchanged if it has
+//! no known alias (a brand-new sender, or the alias table hasn't been
+//! generated/updated yet). Read-only, no LLM call — that consolidation
+//! step is a separate, offline tool (consolidate_senders.pike).
+protected string canonicalize_sender(string raw) {
+  if (!raw || !sizeof(raw)) return raw;
+  string key = SenderKey.normalize_key(raw);
+  string canonical = sender_aliases[key];
+  if (canonical && canonical != raw)
+    log("Sender alias: %O -> %O", raw, canonical);
+  return canonical || raw;
+}
+
 //! Run analysis on cleaned OCR text. Returns mapping or 0.
 protected mapping|int(0..0) analyse(object ai, string ocr_text) {
   ocr_text = clean_ocr_html(ocr_text);
@@ -362,6 +383,9 @@ protected mapping|int(0..0) analyse(object ai, string ocr_text) {
 
   mapping result = call_analysis_model(ai, ocr_text);
   if (!result) return 0;
+
+  if (stringp(result->sender) && sizeof(result->sender))
+    result->sender = canonicalize_sender(result->sender);
 
   log("Analysis result: %d/%02d | %s | %s | confidence=%s",
       (int)(result->filing_date && result->filing_date->year),
@@ -807,6 +831,31 @@ int main(int argc, array(string) argv) {
   SMTP_SERVER         = cfg->smtp->server;
   REPORT_ADDR         = cfg->smtp->report_addr;
   BATCH_IDLE_SECS     = (int)cfg->batch_idle_secs;
+
+  // Load the sender alias table, if one exists yet. Resolved relative to
+  // the config file's directory so it travels with a given deployment's
+  // config.json rather than depending on the process's cwd.
+  string aliases_path = cfg->sender_aliases_path;
+  if (!aliases_path || !sizeof(aliases_path)) {
+    array(string) cfg_parts = config_path / "/";
+    string cfg_dir = sizeof(cfg_parts) > 1 ? cfg_parts[..<1] * "/" : ".";
+    aliases_path = cfg_dir + "/sender_aliases.json";
+  }
+  if (file_stat(aliases_path)) {
+    mixed aerr = catch {
+      mixed decoded = Standards.JSON.decode(Stdio.read_file(aliases_path));
+      if (mappingp(decoded)) sender_aliases = decoded;
+    };
+    if (aerr)
+      log("Warning: could not parse %s, filing without sender aliases: %s",
+          aliases_path, Error.mkerror(aerr)->message());
+    else
+      log("Loaded %d sender alias(es) from %s", sizeof(sender_aliases), aliases_path);
+  } else {
+    log("No sender alias table at %s yet — filing with raw sender names "
+        "(run extract_corpus.pike + consolidate_senders.pike to build one).",
+        aliases_path);
+  }
 
   // Resolve symlinks so paths match what Filesystem.Monitor delivers.
   watch_dir  = System.resolvepath(watch_dir)  || watch_dir;
