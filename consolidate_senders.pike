@@ -218,7 +218,12 @@ array(array(string)) call_consolidate(object ai, mapping cfg, array(string) name
 
   string content = result->first_content();
 
-  mixed parsed = Standards.JSON.decode(content);
+  mixed parsed;
+  mixed json_err = catch { parsed = Standards.JSON.decode(content); };
+  if (json_err)
+    throw(sprintf("model returned invalid JSON (%s). Raw response:\n%s\n",
+                  Error.mkerror(json_err)->message() - "\n", content));
+
   if (!mappingp(parsed) || !arrayp(parsed->groups))
     throw(sprintf("model did not return a valid {\"groups\": [...]} object. "
                   "Raw response:\n%s\n", content));
