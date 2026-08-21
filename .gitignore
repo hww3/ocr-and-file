@@ -1,0 +1,7 @@
+# Local runtime config — contains API tokens, SMTP creds, real file paths.
+# Copy config.example.json to config.json and fill in your values.
+config.json
+
+# Pike compiled bytecode / editor cruft
+*.pikecache
+.DS_Store

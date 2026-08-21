@@ -1,0 +1,31 @@
+{
+  "watch_dir": "/path/to/incoming",
+  "output_dir": "/path/to/FilingCabinet",
+
+  "api": {
+    "base_url": "http://hs-mac-studio.local:8124",
+    "token": "changeme"
+  },
+
+  "models": {
+    "ocr": "chandra",
+    "analysis": "gemma4"
+  },
+
+  "ocr": {
+    "dpi": 200,
+    "max_tokens": 4096
+  },
+
+  "analysis": {
+    "max_tokens": 512
+  },
+
+  "smtp": {
+    "server": "smtp.example.com",
+    "report_addr": "you@example.com"
+  },
+
+  "batch_idle_secs": 10,
+  "magick": "magick"
+}
