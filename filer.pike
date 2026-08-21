@@ -69,6 +69,13 @@ protected string output_dir;
 protected string processed_dir;
 protected string failed_dir;
 
+//! Config file path this run was started with, and the resolved path to
+//! its sender_aliases.json. Both set once in main() and read again by the
+//! background consolidation_worker() thread, which re-invokes
+//! extract_corpus.pike/consolidate_senders.pike with the same config.
+protected string config_path;
+protected string aliases_path;
+
 //! Sender alias table produced by consolidate_senders.pike, keyed by
 //! SenderKey.normalize_key(raw_sender) -> canonical display name. Loaded
 //! once at startup; empty mapping if sender_aliases.json doesn't exist yet
@@ -361,6 +368,13 @@ protected mapping|int(0..0) call_analysis_model(object ai, string text) {
   return 0;
 }
 
+//! Set to 1 whenever canonicalize_sender() misses the alias table during
+//! the current batch (i.e. a sender was filed under a raw/unaliased name).
+//! Read and cleared by send_batch_report() to decide whether to kick off a
+//! background consolidation pass. Protected by batch_mutex, same as the
+//! rest of the batch state.
+protected int batch_had_alias_miss = 0;
+
 //! Look up a raw sender string in the sender_aliases.json table and return
 //! its canonical display name, or the original string unchanged if it has
 //! no known alias (a brand-new sender, or the alias table hasn't been
@@ -370,8 +384,15 @@ protected string canonicalize_sender(string raw) {
   if (!raw || !sizeof(raw)) return raw;
   string key = SenderKey.normalize_key(raw);
   string canonical = sender_aliases[key];
-  if (canonical && canonical != raw)
+  if (canonical && canonical != raw) {
     log("Sender alias: %O -> %O", raw, canonical);
+  } else if (!canonical) {
+    // Unknown key: either a brand-new sender, or one not yet consolidated.
+    // Flag it so the batch-idle hook knows to run extraction+consolidation.
+    Thread.MutexKey key2 = batch_mutex->lock();
+    batch_had_alias_miss = 1;
+    destruct(key2);
+  }
   return canonical || raw;
 }
 
@@ -496,11 +517,21 @@ protected void record_result(mapping result) {
 protected void send_batch_report() {
   Thread.MutexKey key = batch_mutex->lock();
   array(mapping) results = batch_results;
+  int had_alias_miss = batch_had_alias_miss;
   batch_results = ({});
+  batch_had_alias_miss = 0;
   batch_timer_id = 0;
   destruct(key);
 
   if (!sizeof(results)) return;
+
+  // If this batch filed anything under a raw/unaliased sender name, kick
+  // off a background consolidation pass so future occurrences (and, once
+  // it completes, this batch's own strays) pick up a canonical name. This
+  // runs as a detached subprocess so it never blocks the next incoming
+  // file — see run_consolidation_then_reconcile().
+  if (had_alias_miss)
+    run_consolidation_then_reconcile(results);
 
   int n_ok  = 0;
   int n_fail = 0;
@@ -553,6 +584,127 @@ protected void send_batch_report() {
   };
   if (err)
     log("Failed to send batch report: %s", Error.mkerror(err)->message());
+}
+
+// ---------------------------------------------------------------------------
+// Post-batch sender consolidation + rename reconciliation
+//
+// filer.pike deliberately never runs LLM consolidation inline while filing
+// a document (see canonicalize_sender()) — that needs the whole corpus for
+// context and would add per-file latency/cost. Instead, when a batch filed
+// anything under a raw/unaliased sender name, we run the two offline corpus
+// tools (extract_corpus.pike, consolidate_senders.pike) as a detached
+// background subprocess right after the batch settles, then reload the
+// alias table and rename any files *from this batch* whose raw sender name
+// just picked up a (possibly different) canonical name — closing the
+// "random one-off Chase Card Services" window William was worried about,
+// without ever blocking the filing hot path.
+// ---------------------------------------------------------------------------
+
+//! Run extract_corpus.pike + consolidate_senders.pike against the live
+//! archive in a background thread, then reload sender_aliases.json and
+//! reconcile filenames for the files just filed in this batch. Never
+//! throws into the caller — all errors are logged and this is best-effort
+//! housekeeping, not required for filer.pike's core job.
+protected void run_consolidation_then_reconcile(array(mapping) batch_results_snapshot) {
+  Thread.Thread(consolidation_worker, batch_results_snapshot);
+}
+
+protected void consolidation_worker(array(mapping) batch_results_snapshot) {
+  string script_dir = combine_path(__FILE__, "..");
+  string corpus_tmp = combine_path(script_dir, ".corpus-consolidate-tmp.json");
+
+  log("Sender consolidation: new/unaliased sender(s) seen this batch — "
+      "running extract_corpus.pike + consolidate_senders.pike in the background.");
+
+  mixed err = catch {
+    // 1. Extract the current corpus from the live archive.
+    array(string) extract_cmd = ({ "pike", "-M", script_dir,
+      combine_path(script_dir, "extract_corpus.pike"), config_path });
+    Stdio.File extract_out = Stdio.File();
+    Process.Process extract_proc = Process.Process(extract_cmd,
+      (["stdout": extract_out->pipe(Stdio.PROP_IPC)]));
+    string corpus_json = extract_out->read();
+    extract_out->close();
+    int extract_status = extract_proc->wait();
+    if (extract_status) {
+      log("Sender consolidation: extract_corpus.pike exited %d, aborting", extract_status);
+      return;
+    }
+    Stdio.write_file(corpus_tmp, corpus_json);
+
+    // 2. Consolidate against the persisted alias table (incremental — only
+    //    new cluster keys since last run actually hit the LLM).
+    array(string) consolidate_cmd = ({ "pike", "-M", script_dir,
+      combine_path(script_dir, "consolidate_senders.pike"),
+      config_path, corpus_tmp, "--aliases", aliases_path });
+    int consolidate_status = Process.Process(consolidate_cmd)->wait();
+    rm(corpus_tmp);
+    if (consolidate_status) {
+      log("Sender consolidation: consolidate_senders.pike exited %d", consolidate_status);
+      return;
+    }
+  };
+  if (err) {
+    log("Sender consolidation: background pass failed: %s",
+        stringp(err) ? err : Error.mkerror(err)->message());
+    if (file_stat(corpus_tmp)) rm(corpus_tmp);
+    return;
+  }
+
+  // 3. Reload the alias table in-process so future files in this run pick
+  //    up any newly-learned aliases immediately.
+  mapping(string:string) fresh_aliases = sender_aliases;
+  mixed reload_err = catch {
+    if (file_stat(aliases_path)) {
+      mixed decoded = Standards.JSON.decode(Stdio.read_file(aliases_path));
+      if (mappingp(decoded)) fresh_aliases = decoded;
+    }
+  };
+  if (reload_err) {
+    log("Sender consolidation: could not reload %s after consolidating: %s",
+        aliases_path, Error.mkerror(reload_err)->message());
+    return;
+  }
+  sender_aliases = fresh_aliases;
+  log("Sender consolidation: reloaded %d alias(es) from %s", sizeof(sender_aliases), aliases_path);
+
+  // 4. Reconciliation: for each file successfully filed in this batch,
+  //    check whether its raw sender's canonical name has changed now that
+  //    consolidation has run, and rename the file in place if so.
+  int renamed = 0;
+  foreach (batch_results_snapshot, mapping r) {
+    if (!r->success || !r->dest || !r->sender) continue;
+    string key = SenderKey.normalize_key(r->sender);
+    string canonical = sender_aliases[key];
+    if (!canonical || canonical == r->sender) continue;  // no change
+
+    string dir = combine_path(r->dest, "..");
+    string old_base = (r->dest / "/")[-1];
+    // old_base looks like "<raw-sender>-<classification>[-<n>].pdf"; the
+    // filed sender segment is exactly r->sender (sanitised), so replace
+    // just that leading segment rather than re-deriving from scratch.
+    string sanitised_old = sanitise(r->sender);
+    string sanitised_new = sanitise(canonical);
+    if (!has_prefix(old_base, sanitised_old + "-")) continue;  // shouldn't happen
+    string new_base = sanitised_new + "-" + old_base[sizeof(sanitised_old) + 1..];
+    string new_dest = dir + "/" + new_base;
+
+    if (new_dest == r->dest) continue;
+    if (file_stat(new_dest)) {
+      log("Sender consolidation: reconciliation skipped, target exists: %s", new_dest);
+      continue;
+    }
+    if (mv(r->dest, new_dest)) {
+      log("Sender consolidation: renamed %s -> %s (%s -> %s)",
+          old_base, new_base, r->sender, canonical);
+      renamed++;
+    } else {
+      log("Sender consolidation: rename failed for %s", r->dest);
+    }
+  }
+  if (renamed)
+    log("Sender consolidation: reconciled %d filename(s) in this batch to canonical sender names.", renamed);
 }
 
 // ---------------------------------------------------------------------------
@@ -809,7 +961,7 @@ protected void run_worker(object ai) {
 // ---------------------------------------------------------------------------
 
 int main(int argc, array(string) argv) {
-  string config_path = Config.resolve_path(argc >= 2 ? argv[1] : 0);
+  config_path = Config.resolve_path(argc >= 2 ? argv[1] : 0);
   mapping cfg;
   mixed cfg_err = catch { cfg = Config.load(config_path); };
   if (cfg_err) {
@@ -835,7 +987,7 @@ int main(int argc, array(string) argv) {
   // Load the sender alias table, if one exists yet. Resolved relative to
   // the config file's directory so it travels with a given deployment's
   // config.json rather than depending on the process's cwd.
-  string aliases_path = cfg->sender_aliases_path;
+  aliases_path = cfg->sender_aliases_path;
   if (!aliases_path || !sizeof(aliases_path)) {
     array(string) cfg_parts = config_path / "/";
     string cfg_dir = sizeof(cfg_parts) > 1 ? cfg_parts[..<1] * "/" : ".";
