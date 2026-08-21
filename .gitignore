@@ -2,6 +2,12 @@
 # Copy config.example.json to config.json and fill in your values.
 config.json
 
+# Generated data files — corpus reports and sender alias tables are outputs
+# of extract_corpus.pike / consolidate_senders.pike, not source. They also
+# reflect one person's real filing archive, not something to publish.
+corpus.json
+sender_aliases.json
+
 # Pike compiled bytecode / editor cruft
 *.pikecache
 .DS_Store
