@@ -3,10 +3,15 @@
 //! identify the filing date, sender, and document classification.
 //!
 //! Usage (pipe from ocr.pike):
-//!   pike -M. ocr.pike document.pdf | pike -M. analyze.pike
+//!   pike -M. ocr.pike document.pdf | pike -M. analyze.pike [config.json]
 //!
 //! Usage (from a saved OCR text file):
-//!   pike -M. analyze.pike ocr_output.txt
+//!   pike -M. analyze.pike ocr_output.txt [config.json]
+//!
+//! If the config path is omitted, it is resolved via $OCR_FILER_CONFIG or
+//! defaults to "./config.json" (see Config.pmod). Copy config.example.json
+//! to get started. Note only api.base_url, api.token, models.analysis, and
+//! analysis.max_tokens are used by this tool.
 //!
 //! Output: a single JSON object on stdout, e.g.
 //! @code
@@ -20,18 +25,19 @@
 //! Errors and progress go to stderr.
 
 // ---------------------------------------------------------------------------
-// Configuration
+// Configuration — loaded at startup from config.json; see Config.pmod.
 // ---------------------------------------------------------------------------
 
-protected constant API_BASE_URL = "http://127.0.0.1:8000";
-protected constant MODEL_NAME   = "gemma4";
+protected string API_BASE_URL;
+protected string API_TOKEN;
+protected string MODEL_NAME;
 
 //! Characters to send on the first attempt. If confidence is not "high",
 //! the full document is sent for a second attempt.
 protected constant INITIAL_CHUNK = 8000;
 
 //! Max tokens for the analysis response. The JSON output is small.
-protected constant MAX_TOKENS = 512;
+protected int MAX_TOKENS;
 
 protected constant SYSTEM_PROMPT =
   "You are a talented financial accounts payable analyst. "
@@ -136,18 +142,44 @@ string clean_ocr_html(string html) {
 // ---------------------------------------------------------------------------
 
 int main(int argc, array(string) argv) {
+  // argv[1], if present and not a config file, is treated as the OCR text
+  // path; argv[2] (or argv[1] when argv[1] is the config) is the config
+  // path override. A bare ".json" argument in slot 1 is treated as config
+  // so `analyze.pike config.json` (no text file, reading from stdin) works.
+  string text_path, config_arg;
+  if (argc >= 2) {
+    if (has_suffix(lower_case(argv[1]), ".json")) {
+      config_arg = argv[1];
+    } else {
+      text_path = argv[1];
+      if (argc >= 3) config_arg = argv[2];
+    }
+  }
+
+  string config_path = Config.resolve_path(config_arg);
+  mapping cfg;
+  mixed cfg_err = catch { cfg = Config.load(config_path); };
+  if (cfg_err) {
+    werror("%s", stringp(cfg_err) ? cfg_err : Error.mkerror(cfg_err)->message());
+    return 1;
+  }
+
+  API_BASE_URL = cfg->api->base_url;
+  API_TOKEN    = cfg->api->token || "";
+  MODEL_NAME   = cfg->models->analysis;
+  MAX_TOKENS   = (int)cfg->analysis->max_tokens;
+
   // Read OCR text from a file argument or from stdin.
   string ocr_text;
 
-  if (argc >= 2) {
-    string path = argv[1];
-    if (!file_stat(path)) {
-      werror("Error: file not found: %s\n", path);
+  if (text_path) {
+    if (!file_stat(text_path)) {
+      werror("Error: file not found: %s\n", text_path);
       return 1;
     }
-    ocr_text = Stdio.read_file(path);
+    ocr_text = Stdio.read_file(text_path);
     if (!ocr_text) {
-      werror("Error: could not read %s\n", path);
+      werror("Error: could not read %s\n", text_path);
       return 1;
     }
   } else {

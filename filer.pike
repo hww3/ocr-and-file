@@ -3,7 +3,11 @@
 //! using OCR + document analysis to determine the destination path.
 //!
 //! Usage:
-//!   pike -M. filer.pike <watch_dir> <output_dir>
+//!   pike -M. filer.pike [config.json]
+//!
+//! If the config path is omitted, it is resolved via
+//! $OCR_FILER_CONFIG or defaults to "./config.json" (see Config.pmod).
+//! Copy config.example.json to get started.
 //!
 //! Destination path format:
 //!   <output_dir>/<year>/<month>/<Sender>-<classification>.pdf
@@ -19,22 +23,22 @@
 //! (backed by FSEvents on macOS, inotify on Linux).
 
 // ---------------------------------------------------------------------------
-// Configuration
+// Configuration — loaded at startup from config.json; see Config.pmod.
 // ---------------------------------------------------------------------------
 
-protected constant API_BASE_URL = "http://hs-mac-studio.local:8124";
-protected constant API_TOKEN = "1234";
-protected constant MAGICK        = "magick";
-protected constant OCR_MODEL     = "chandra";
-protected constant ANALYSIS_MODEL = "gemma4";
-protected constant OCR_DPI       = 200;
-protected constant OCR_MAX_TOKENS = 4096;
-protected constant ANALYSIS_MAX_TOKENS = 512;
+protected string API_BASE_URL;
+protected string API_TOKEN;
+protected string MAGICK;
+protected string OCR_MODEL;
+protected string ANALYSIS_MODEL;
+protected int    OCR_DPI;
+protected int    OCR_MAX_TOKENS;
+protected int    ANALYSIS_MAX_TOKENS;
 
-protected constant SMTP_SERVER   = "smtp.inst.hww3.hickory.cns.welliver.org";
-protected constant REPORT_ADDR   = "william@welliver.org";
+protected string SMTP_SERVER;
+protected string REPORT_ADDR;
 // Seconds the inbox must be empty before a batch report is sent.
-protected constant BATCH_IDLE_SECS = 10;
+protected int BATCH_IDLE_SECS;
 
 protected constant OCR_PROMPT = "Convert this image to markdown.";
 
@@ -781,13 +785,28 @@ protected void run_worker(object ai) {
 // ---------------------------------------------------------------------------
 
 int main(int argc, array(string) argv) {
-  if (argc < 3) {
-    werror("Usage: pike -M. filer.pike <watch_dir> <output_dir>\n");
+  string config_path = Config.resolve_path(argc >= 2 ? argv[1] : 0);
+  mapping cfg;
+  mixed cfg_err = catch { cfg = Config.load(config_path); };
+  if (cfg_err) {
+    werror("%s", stringp(cfg_err) ? cfg_err : Error.mkerror(cfg_err)->message());
     return 1;
   }
 
-  watch_dir  = argv[1];
-  output_dir = argv[2];
+  watch_dir  = cfg->watch_dir;
+  output_dir = cfg->output_dir;
+
+  API_BASE_URL        = cfg->api->base_url;
+  API_TOKEN           = cfg->api->token || "";
+  MAGICK              = cfg->magick;
+  OCR_MODEL           = cfg->models->ocr;
+  ANALYSIS_MODEL      = cfg->models->analysis;
+  OCR_DPI             = (int)cfg->ocr->dpi;
+  OCR_MAX_TOKENS      = (int)cfg->ocr->max_tokens;
+  ANALYSIS_MAX_TOKENS = (int)cfg->analysis->max_tokens;
+  SMTP_SERVER         = cfg->smtp->server;
+  REPORT_ADDR         = cfg->smtp->report_addr;
+  BATCH_IDLE_SECS     = (int)cfg->batch_idle_secs;
 
   // Resolve symlinks so paths match what Filesystem.Monitor delivers.
   watch_dir  = System.resolvepath(watch_dir)  || watch_dir;
